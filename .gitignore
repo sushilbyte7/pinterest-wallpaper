@@ -1,0 +1,4 @@
+data/
+Favorites/
+__pycache__/
+*.pyc

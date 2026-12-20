@@ -1,0 +1,21 @@
+{
+  "_note": "feed_url is THE one place for the wallpaper feed address (Muse curates the feed; this program only downloads from it). keywords is your taste reference for Muse - curation is done by Muse, so to change what kind of wallpapers you get, tell Muse, or edit keywords here and tell Muse. feedback_url is where I Like This Wallpaper / Not For Me feedback is sent so Muse can learn your taste; feedback_key, if set, must be a public INSERT-ONLY key (never a private/admin key - anyone with this folder can read it). min_change_interval_hours: the wallpaper changes only at startup, never while the PC is on, and only if at least this many hours passed since the last change (0 = change at every startup). Day/night: light wallpapers in the day, dark at night (day_start_hour to night_start_hour); set day_night_enabled to false to turn it off.",
+  "feed_url": "",
+  "feedback_url": "",
+  "feedback_key": "",
+  "min_change_interval_hours": 6,
+  "keywords": [],
+  "queue_size": 15,
+  "max_queue_mb": 300,
+  "min_width": 1920,
+  "min_height": 1080,
+  "fallback_min_width": 1024,
+  "fallback_min_height": 576,
+  "refill_max_per_run": 5,
+  "download_pause_seconds": 1.0,
+  "history_limit": 1000,
+  "day_night_enabled": true,
+  "day_start_hour": 7,
+  "night_start_hour": 19,
+  "luminance_threshold": 0.45
+}
