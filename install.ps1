@@ -315,7 +315,12 @@ if ($startupDir) {
         $shortcut.Arguments = "`"$trayScript`""
         $shortcut.WorkingDirectory = $here
         $shortcut.Description = "Pinterest Wallpaper tray icon"
-        $shortcut.IconLocation = "$pythonw,0"
+        $appIcon = Join-Path $here "assets\app-icon.ico"
+        if (Test-Path -LiteralPath $appIcon) {
+            $shortcut.IconLocation = "$appIcon,0"
+        } else {
+            $shortcut.IconLocation = "$pythonw,0"
+        }
         $shortcut.Save()
         Write-Host "Startup shortcut created: $shortcutPath"
         Write-Host "  (tray icon starts at every logon; no desktop shortcut)"

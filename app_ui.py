@@ -348,6 +348,9 @@ class WallpaperApi:
 # window
 # --------------------------------------------------------------------------
 def run() -> int:
+    # Own taskbar identity first, before any window exists, so the
+    # taskbar/Alt-Tab show the app icon instead of Python's.
+    tray.set_app_user_model_id()
     wp.setup_logging()
     guard = tray.SingleInstance(
         lock_path=wp.DATA_DIR / "app.lock", mutex_name=APP_MUTEX_NAME)
@@ -389,7 +392,11 @@ def run() -> int:
     threading.Thread(target=watch_focus, daemon=True,
                      name="app-focus-watch").start()
     try:
-        webview.start()
+        # pywebview >= 6.2 applies this .ico to the WinForms window
+        # (title bar + taskbar + Alt-Tab); without it, it extracts
+        # the icon from sys.executable - the Python logo.
+        icon = str(tray.ICON_ICO) if tray.ICON_ICO.is_file() else None
+        webview.start(icon=icon)
     finally:
         guard.release()
     return 0

@@ -406,6 +406,10 @@ want to keep them elsewhere.
 - The app window fonts (Boska Bold and Switzer Variable, both free)
   are not stored in this repo; see `TYPOGRAPHY.md` for where they come
   from. Without them the window falls back to a system font.
+- The app icon (`assets/app-icon.ico` / `.png`, purple gradient mark
+  used in the taskbar, title bar, Alt-Tab, tray and Startup shortcut)
+  ships in the release zip; regenerate it anytime with
+  `python tools/make_icon.py`.
 
 Created with ❤ by Sushil
 
