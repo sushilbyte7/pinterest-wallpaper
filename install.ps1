@@ -1,5 +1,16 @@
-# Registers two scheduled tasks plus a Startup-folder shortcut
+# Registers three scheduled tasks plus a Startup-folder shortcut
 # (NO desktop shortcuts):
+#   PinterestWallpaper-PreApply  at boot, as SYSTEM, BEFORE logon:
+#                              if the minimum interval passed, the
+#                              next wallpaper is pre-set (registry
+#                              hive + TranscodedWallpaper cache) so
+#                              the desktop already shows it at
+#                              sign-in - the change is never seen.
+#                              Creating a SYSTEM task needs admin, so
+#                              setup asks once via UAC; declining is
+#                              fine, the logon task below still works
+#                              (wallpaper then changes just after
+#                              logon, as in older versions).
 #   PinterestWallpaper-Apply   at logon only (offline, from queue;
 #                              changes only if min_change_interval_hours
 #                              passed since the last change - the
@@ -24,9 +35,65 @@
 # Safe to re-run over an existing folder: config.json settings, data\
 # (queue, history, blocklist) and Favorites\ are kept; the tasks and
 # shortcut are recreated and the queue is topped up from the feed.
-param([string]$PythonPath)
+param([string]$PythonPath,
+      [switch]$ElevatedPreapply,
+      [string]$UserSid,
+      [string]$UserName,
+      [string]$ProfilePath,
+      [string]$PythonwPath)
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# --- Elevated helper: create the SYSTEM boot (pre-logon) task ---
+# Re-invoked by the main setup below via UAC (or run directly when
+# setup itself is already elevated). Only this step needs admin.
+if ($ElevatedPreapply) {
+    $script = Join-Path $here "wallpaper.py"
+    $argument = "`"$script`" --preapply --user-sid $UserSid " +
+        "--user-name `"$UserName`" --profile-path `"$ProfilePath`""
+    $action = New-ScheduledTaskAction -Execute $PythonwPath `
+        -Argument $argument -WorkingDirectory $here
+    # AtStartup covers restart/full boot. Fast Startup shutdown is a
+    # hybrid hibernate resume and does NOT fire boot triggers, so an
+    # event trigger on Kernel-Power 107 (resumed) covers power-on
+    # after shutdown; wallpaper.py itself refuses to run while the
+    # user is signed in, so sleep-wake resumes change nothing.
+    $bootTrigger = New-ScheduledTaskTrigger -AtStartup
+    $resumeTrigger = New-CimInstance `
+        -ClassName MSFT_TaskEventTrigger `
+        -Namespace Root/Microsoft/Windows/TaskScheduler `
+        -ClientOnly
+    $resumeTrigger.Enabled = $true
+    $resumeTrigger.Subscription = '<QueryList><Query Id="0" ' +
+        'Path="System"><Select Path="System">*[System[Provider' +
+        '[@Name=''Microsoft-Windows-Kernel-Power''] and ' +
+        '(EventID=107)]]</Select></Query></QueryList>'
+    $bootPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" `
+        -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+        -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "PinterestWallpaper-PreApply" `
+        -Action $action -Trigger @($bootTrigger, $resumeTrigger) `
+        -Settings $settings -Principal $bootPrincipal `
+        -Description "Before logon (SYSTEM): pre-set the next queued wallpaper if the minimum change interval passed, so it is already on the desktop at sign-in. Does nothing while the user is signed in." `
+        -Force | Out-Null
+    # Files the SYSTEM task writes in data\ must stay writable by
+    # the user's own tasks: grant the user inheritable Modify.
+    try {
+        $dataDir = Join-Path $here "data"
+        if (-not (Test-Path -LiteralPath $dataDir)) {
+            New-Item -ItemType Directory -Path $dataDir -Force |
+                Out-Null
+        }
+        & icacls $dataDir /grant "*${UserSid}:(OI)(CI)M" /T /Q |
+            Out-Null
+    } catch {}
+    Write-Host "Task created: PinterestWallpaper-PreApply (at boot, before logon, as SYSTEM)"
+    $global:LASTEXITCODE = 0
+    return
+}
 
 # Find a real Python 3.9+ (PATH, py launcher, registry, common folders;
 # the Microsoft Store stub is rejected). install.bat passes the path it
@@ -101,7 +168,7 @@ if (Test-Path -LiteralPath $configPath) {
   "feedback_url": "",
   "feedback_key": "",
   "min_change_interval_hours": 6,
-  "keywords": ["anime", "cars"],
+  "keywords": [],
   "queue_size": 15
 }
 '@ | Set-Content -LiteralPath $configPath -Encoding Ascii
@@ -151,6 +218,66 @@ Register-ScheduledTask -TaskName "PinterestWallpaper-Refill" `
     -Description "Top up wallpaper queue from the curated feed and send queued feedback in background. Never changes the wallpaper." `
     -Force | Out-Null
 Write-Host "Task created: PinterestWallpaper-Refill (2 min after logon, then every 4 hours)"
+
+# --- Pre-logon boot task (SYSTEM): wallpaper already set at sign-in ---
+# Needs admin once (UAC). Any failure/decline degrades gracefully:
+# the logon Apply task above remains the fallback.
+$preapplyDone = $false
+try {
+    $sid = $UserSid
+    $profilePath = $ProfilePath
+    if (-not $sid) {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    }
+    if (-not $profilePath) { $profilePath = $env:USERPROFILE }
+    if (-not $sid -or -not $profilePath) {
+        throw "could not determine user SID/profile"
+    }
+    $isAdmin = $false
+    try {
+        $isAdmin = ([Security.Principal.WindowsPrincipal] `
+            [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {}
+    if ($isAdmin) {
+        & $PSCommandPath -ElevatedPreapply -UserSid $sid `
+            -UserName $me -ProfilePath $profilePath `
+            -PythonwPath $pythonw
+        $preapplyDone = ($LASTEXITCODE -eq 0)
+    } else {
+        Write-Host ""
+        Write-Host "One Windows permission prompt (UAC) will appear now."
+        Write-Host "It creates the boot task that sets the new wallpaper"
+        Write-Host "BEFORE you sign in, so you never see it change."
+        Write-Host "Declining is OK - the wallpaper will then change"
+        Write-Host "just after logon instead, like before."
+        $elevatedArgs = "-NoProfile -ExecutionPolicy Bypass " +
+            "-File `"$PSCommandPath`" -ElevatedPreapply " +
+            "-UserSid $sid -UserName `"$me`" " +
+            "-ProfilePath `"$profilePath`" " +
+            "-PythonwPath `"$pythonw`""
+        $proc = Start-Process -FilePath "powershell.exe" `
+            -ArgumentList $elevatedArgs -Verb RunAs -Wait -PassThru
+        $preapplyDone = ($proc.ExitCode -eq 0)
+    }
+    if ($preapplyDone) {
+        $check = Get-ScheduledTask `
+            -TaskName "PinterestWallpaper-PreApply" `
+            -ErrorAction SilentlyContinue
+        if (-not $check) { $preapplyDone = $false }
+    }
+} catch {
+    Write-Host "Pre-logon boot task not created: $($_.Exception.Message)"
+    $preapplyDone = $false
+}
+if ($preapplyDone) {
+    Write-Host "Pre-logon change is ON: after the minimum interval, the"
+    Write-Host "new wallpaper will already be set when you sign in."
+} else {
+    Write-Host "Pre-logon change is OFF (no admin approval). The wallpaper"
+    Write-Host "will change just after logon instead. Re-run install.bat"
+    Write-Host "and approve the Windows prompt to turn pre-logon on."
+}
 
 # --- System tray icon at logon: Startup-folder shortcut ---
 # Remove the tray scheduled task from older versions first, so the
@@ -293,6 +420,9 @@ if ($trayVerified) {
     Write-Host "         (Startup folder shortcut, no restart needed now)."
     Write-Host ""
     Write-Host "Done! The wallpaper changes only at PC startup (never while the PC is on),"
+    if ($preapplyDone) {
+        Write-Host "pre-set before sign-in, so it is already there when the desktop appears,"
+    }
     Write-Host "and only if at least min_change_interval_hours (default 6) passed since the last change."
     Write-Host "Left-click the red tray icon near the clock for the app window;"
     Write-Host "right-click it for Like / Keep / Not For Me / Change Now and more."

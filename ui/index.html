@@ -5,11 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wallpaper App</title>
 <style>
-  /* Display serif: Zodiak Bold (Fontshare, free) — closest legal free
-     match to Brier Bold (paid) used for headings on landonorris.com.
-     Body: Mona Sans Variable (OFL) — the same body face that site uses. */
-  @font-face { font-family: "Zodiak"; src: url("fonts/zodiak-700.woff2") format("woff2"); font-weight: 700; font-display: swap; }
-  @font-face { font-family: "Mona Sans"; src: url("fonts/mona-sans-variable.woff2") format("woff2-variations"); font-weight: 200 900; font-stretch: 75% 125%; font-display: swap; }
+  /* Reference: synchronized.studio — RL Unno (big headlines) over
+     Founders Grotesk (body/headings), both paid foundry faces
+     (Regular Lines / Klim), so not used or copied here. Closest
+     legal free matches (Fontshare): Boska Bold, a condensed
+     high-contrast display serif, for headlines; Switzer Variable,
+     a clean grotesque, for body/buttons. See TYPOGRAPHY.md. */
+  @font-face { font-family: "Boska"; src: url("fonts/boska-700.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+  @font-face { font-family: "Switzer"; src: url("fonts/switzer-variable.woff2") format("woff2-variations"); font-weight: 100 900; font-display: swap; }
 
   :root {
     --bg: #07090f;
@@ -28,8 +31,8 @@
     --card-pad: 11px;
     --r-inner: calc(var(--r-card) - var(--card-pad) - 1px); /* 9px */
     --r-hero-chip: calc(var(--r-card) - 18px);               /* 8px */
-    --font-display: "Zodiak", Georgia, "Times New Roman", serif;
-    --font-body: "Mona Sans", "Segoe UI", system-ui, sans-serif;
+    --font-display: "Boska", Georgia, "Times New Roman", serif;
+    --font-body: "Switzer", "Segoe UI", system-ui, sans-serif;
     --fs-display: clamp(34px, 4.4vw, 52px);
     --fs-h2: clamp(18px, 1.9vw, 22px);
     --fs-body: clamp(13px, 1.25vw, 14.5px);
@@ -98,7 +101,7 @@
     background: linear-gradient(140deg, var(--accent), #4f2ee0);
     box-shadow: 0 8px 24px rgba(124,92,255,.55), 0 0 0 1px rgba(255,255,255,.18) inset;
   }
-  .brand-name { font-family: var(--font-body); font-weight: 800; font-stretch: 86%; font-size: 16px; letter-spacing: .08em; line-height: 1.1; }
+  .brand-name { font-family: var(--font-body); font-weight: 800; font-size: 16px; letter-spacing: .08em; line-height: 1.1; }
   .brand-sub { font-size: var(--fs-label); letter-spacing: .22em; text-transform: uppercase; color: rgba(255,255,255,.72); font-weight: 600; }
   .chip {
     display: inline-flex; align-items: center; gap: 7px;
@@ -128,7 +131,7 @@
     display: inline-flex; align-items: center; justify-content: center; gap: 8px;
     padding: 11px 16px; border-radius: var(--r-inner);
     background: var(--panel-strong); border: 1px solid var(--border);
-    font-size: var(--fs-body); font-weight: 700; font-stretch: 88%; letter-spacing: .02em;
+    font-size: var(--fs-body); font-weight: 700;  letter-spacing: .02em;
     transition: transform .16s ease, background .16s ease, box-shadow .16s ease, border-color .16s ease;
   }
   .btn:hover:not(:disabled) { transform: translateY(-1px); background: rgba(255,255,255,.11); border-color: rgba(255,255,255,.18); }
@@ -179,6 +182,17 @@
   }
   .paused-banner.show { display: flex; }
   .paused-banner .btn { margin-left: auto; padding: 7px 13px; font-size: var(--fs-small); }
+  .update-banner {
+    display: none; margin-top: 12px; padding: 11px 13px; border-radius: var(--r-inner);
+    background: rgba(34,211,238,.1); border: 1px solid rgba(34,211,238,.35);
+    align-items: center; gap: 8px; font-size: var(--fs-small); font-weight: 600; color: #a5f3fc;
+  }
+  .update-banner.show { display: flex; }
+  .update-banner .btn { padding: 7px 13px; font-size: var(--fs-small); }
+  .update-banner .grow { flex: 1; }
+  .version-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  .version-row .note { margin: 0; }
+  .version-row .btn { margin-left: auto; padding: 6px 12px; font-size: var(--fs-small); }
 
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 9px; }
   .stat { border-radius: var(--r-inner); background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.06); padding: 7px 11px; }
@@ -334,6 +348,11 @@
         <span>Rotation is paused — this wallpaper stays until you resume.</span>
         <button class="btn" data-action="resume">Resume</button>
       </div>
+      <div class="update-banner" id="updateBanner">
+        <span class="grow" id="updateText">Update available</span>
+        <button class="btn" id="updateLaterBtn">Later</button>
+        <button class="btn btn-like" id="updateNowBtn">Update Now</button>
+      </div>
       <div class="stats">
         <div class="stat"><div class="num" id="statQueue">–</div><div class="lbl">In queue</div></div>
         <div class="stat"><div class="num" id="statLiked">–</div><div class="lbl">Liked</div></div>
@@ -345,7 +364,7 @@
       <h2>Up next <span class="hint" id="queueHint"></span></h2>
       <div class="thumbs" id="thumbs"></div>
       <p class="queue-empty" id="queueEmpty" style="display:none">
-        Queue is empty right now — the next refill will top it up from the feed.
+        Queue is empty right now — Change Now will fetch a fresh wallpaper first.
       </p>
     </section>
 
@@ -392,6 +411,10 @@
         <button class="btn btn-save" id="saveBtn">Save settings</button>
         <span class="dirty" id="dirtyFlag">Unsaved changes</span>
       </div>
+      <div class="version-row">
+        <p class="note" id="versionText">Version</p>
+        <button class="btn" id="checkUpdateBtn">Check for updates</button>
+      </div>
     </section>
   </div>
 </div>
@@ -402,12 +425,13 @@
   let state = null;
   let toastTimer = null;
 
-  function toast(message, isError) {
+  function toast(message, isError, durationMs) {
     const el = $("toast");
     el.textContent = message;
     el.className = "toast show" + (isError ? " err" : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = "toast"; }, 3600);
+    toastTimer = setTimeout(() => { el.className = "toast"; },
+      durationMs || 3600);
   }
 
   function api() {
@@ -438,6 +462,11 @@
     $("openPinBtn").disabled = !cur.pin_url;
     $("favoritesLabel").textContent = "Favorites · " + s.favorites_count;
     $("pausedBanner").className = "paused-banner" + (s.paused ? " show" : "");
+    $("updateBanner").className = "update-banner" + (s.update ? " show" : "");
+    if (s.update) $("updateText").textContent =
+      "Update available: v" + s.update.version +
+      " (installed v" + s.version + ")";
+    $("versionText").textContent = "Version " + (s.version || "");
     $("statQueue").textContent = s.queue_count + "/" + s.queue_size;
     $("statLiked").textContent = s.liked;
     $("statFavorites").textContent = s.favorites_count;
@@ -491,6 +520,15 @@
     const bridge = api();
     if (!bridge) { toast("App bridge not ready yet.", true); return; }
     document.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    // Empty queue: Change Now / Not For Me fetch a fresh wallpaper
+    // first (a few seconds) instead of erroring - say so while waiting.
+    if ((method === "change_now" || method === "not_for_me") &&
+        state && !state.queue_count) {
+      toast("Fetching a fresh wallpaper...", false, 60000);
+    }
+    if (method === "update_now") {
+      toast("Downloading update...", false, 120000);
+    }
     try {
       const result = arg === undefined
         ? await bridge[method]() : await bridge[method](arg);
@@ -507,6 +545,9 @@
   document.querySelectorAll("[data-action]").forEach((btn) => {
     btn.addEventListener("click", () => call(btn.dataset.action));
   });
+  $("updateNowBtn").addEventListener("click", () => call("update_now"));
+  $("updateLaterBtn").addEventListener("click", () => call("snooze_update"));
+  $("checkUpdateBtn").addEventListener("click", () => call("check_update"));
   $("openPinBtn").addEventListener("click", () => call("open_pin"));
   $("favoritesBtn").addEventListener("click", () => call("open_favorites"));
   $("kwAddBtn").addEventListener("click", addKeyword);

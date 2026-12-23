@@ -152,6 +152,9 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertIn("New-ScheduledTaskPrincipal", ps1)
         self.assertIn("-LogonType Interactive", ps1)
         self.assertEqual(ps1.count("-Principal $principal"), 2)
+        # Plus the SYSTEM boot (pre-logon) task principal.
+        self.assertIn('-UserId "SYSTEM"', ps1)
+        self.assertIn("-Principal $bootPrincipal", ps1)
 
     def test_resolve_bat_prints_path_or_explanation(self):
         bat = (ROOT / "resolve_python.bat").read_text(encoding="utf-8")

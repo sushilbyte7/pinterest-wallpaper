@@ -152,7 +152,7 @@ class BridgeTests(TempDataMixin, unittest.TestCase):
         self.assertTrue(state["queue"][0]["thumb"].startswith(
             "data:image/jpeg;base64,"))
         self.assertFalse(state["paused"])
-        self.assertEqual(state["keywords"], [])
+        self.assertEqual(state["keywords"], [])  # blank in public copy
         json.dumps(state)  # must be bridge-serialisable
 
 
@@ -180,12 +180,9 @@ class SingleInstanceFocusTests(TempDataMixin, unittest.TestCase):
 class PackagingTests(unittest.TestCase):
     def test_ui_assets_and_fonts_bundled(self):
         index = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
-        for name in ("zodiak-700.woff2", "mona-sans-variable.woff2"):
-            font = ROOT / "ui" / "fonts" / name
-            # Fonts are not stored in the public repo (see TYPOGRAPHY.md);
-            # when present locally they must be real files.
-            if font.exists():
-                self.assertGreater(font.stat().st_size, 5000, name)
+        # Font binaries are not stored in this repo (see
+        # TYPOGRAPHY.md); the window falls back to a system font.
+        for name in ("boska-700.woff2", "switzer-variable.woff2"):
             self.assertIn(name, index)
         # No external requests from the window (offline-safe).
         self.assertNotIn("https://", index)

@@ -25,6 +25,7 @@ import sys
 import threading
 from pathlib import Path
 
+import updater
 import wallpaper as wp
 
 APP_NAME = "Pinterest Wallpaper"
@@ -142,8 +143,17 @@ def status_text() -> str:
 # --------------------------------------------------------------------------
 # menu spec + action dispatch (pystray-free, unit-testable)
 # --------------------------------------------------------------------------
-def menu_spec(paused: bool) -> list[dict]:
-    """Menu entries in order. 'separator' entries have action=None."""
+def menu_spec(paused: bool,
+              update_version: str | None = None) -> list[dict]:
+    """Menu entries in order. 'separator' entries have action=None.
+    When a newer release is known, the update entry offers it
+    directly; otherwise it is a plain manual check."""
+    update_entry = (
+        {"label": f"Update Available: v{update_version} - Install",
+         "action": "update", "enabled": True, "checked": False}
+        if update_version else
+        {"label": "Check for Updates", "action": "check_update",
+         "enabled": True, "checked": False})
     return [
         {"label": "Open Wallpaper App", "action": "open_app",
          "enabled": True, "checked": False},
@@ -164,6 +174,7 @@ def menu_spec(paused: bool) -> list[dict]:
          "enabled": True, "checked": False},
         {"label": "Edit Settings", "action": "settings",
          "enabled": True, "checked": False},
+        update_entry,
         {"label": "-", "action": None, "enabled": True, "checked": False},
         {"label": "Exit", "action": "exit",
          "enabled": True, "checked": False},
@@ -208,7 +219,7 @@ def dispatch(action: str, cfg: dict | None = None, deps: dict | None = None):
     """
     cfg = cfg if cfg is not None else wp.load_config()
     d = {
-        "apply_next": wp.apply_next,
+        "change_now": wp.change_now,
         "like_current": wp.like_current,
         "send_feedback_async": wp.send_feedback_async,
         "keep_current": wp.keep_current,
@@ -218,6 +229,13 @@ def dispatch(action: str, cfg: dict | None = None, deps: dict | None = None):
         "open_original_pin": wp.open_original_pin,
         "open_path": _open_path,
         "launch_app": _launch_app,
+        "check_update": lambda: updater.check_for_update(force=True),
+        "pending_update": updater.pending_update,
+        "apply_update": updater.apply_update,
+        "snooze_update": updater.snooze,
+        "installer_changed": updater.installer_changed,
+        "spawn_restart": updater.spawn_restart_helper,
+        "current_version": updater.current_version,
     }
     if deps:
         d.update(deps)
@@ -227,9 +245,12 @@ def dispatch(action: str, cfg: dict | None = None, deps: dict | None = None):
     if action == "change":
         if d["is_paused"]():
             d["set_paused"](False)
-        if d["apply_next"](cfg, force=True):
+        # change_now fetches a fresh wallpaper first when the queue
+        # is empty, so this only fails offline / nothing suitable.
+        if d["change_now"](cfg):
             return True, "New wallpaper set."
-        return False, "No wallpaper ready in the queue yet."
+        return False, ("Couldn't fetch a fresh wallpaper - check your "
+                       "internet connection. Current wallpaper kept.")
     if action == "like":
         # Feedback only: no save, no pause, rotation continues. The
         # send runs on a background thread; the tray never freezes.
@@ -255,9 +276,9 @@ def dispatch(action: str, cfg: dict | None = None, deps: dict | None = None):
         if replaced:
             return True, ("Blocked. That wallpaper will never come back. "
                           "Muse noted the dislike.")
-        return False, ("Blocked, but the queue is empty right now, so it "
-                       "stays until the next refill replaces it. "
-                       "Muse noted the dislike.")
+        return False, ("Blocked, but no fresh wallpaper could be "
+                       "fetched (offline?), so it stays until a refill "
+                       "replaces it. Muse noted the dislike.")
     if action == "open_pin":
         if d["open_original_pin"]():
             return True, "Opening the original pin in your browser..."
@@ -267,6 +288,37 @@ def dispatch(action: str, cfg: dict | None = None, deps: dict | None = None):
         return bool(d["open_path"](wp.FAVORITES_DIR)), "Opening Favorites folder..."
     if action == "settings":
         return bool(d["open_path"](wp.CONFIG_PATH)), "Opening config.json..."
+    if action == "check_update":
+        info = d["check_update"]()
+        if info:
+            return True, (f"Update available: v{info['version']} "
+                          f"(installed v{d['current_version']()}). "
+                          "Use 'Update Available' in this menu or "
+                          "the app banner to install it.")
+        return True, (f"You are on the latest version "
+                      f"(v{d['current_version']()}).")
+    if action == "snooze_update":
+        info = d["pending_update"]()
+        if info:
+            d["snooze_update"](info["version"])
+            return True, (f"OK, v{info['version']} will not be "
+                          "offered again. The next version will.")
+        return True, "No update is pending."
+    if action == "update":
+        info = d["pending_update"]() or d["check_update"]()
+        if not info:
+            return True, (f"You are on the latest version "
+                          f"(v{d['current_version']()}).")
+        ok, message = d["apply_update"](info)
+        if not ok:
+            return False, message
+        # Restart the tray on the new code. install.bat re-runs only
+        # when the installer itself changed (a UAC prompt may then
+        # appear once, for the pre-logon boot task).
+        d["spawn_restart"](wait_pid=0,
+                           run_installer=d["installer_changed"]())
+        return True, (f"{message} The tray icon is restarting; "
+                      "reopen the app window to see the new version.")
     if action == "exit":
         return True, "exit"
     return False, f"Unknown action: {action}"
@@ -275,6 +327,16 @@ def dispatch(action: str, cfg: dict | None = None, deps: dict | None = None):
 # --------------------------------------------------------------------------
 # pystray glue (Windows; imported lazily)
 # --------------------------------------------------------------------------
+def _current_menu_spec() -> list[dict]:
+    info = None
+    try:
+        info = updater.pending_update()
+    except Exception:
+        pass
+    return menu_spec(wp.is_paused(),
+                     info["version"] if info else None)
+
+
 def build_menu(pystray, on_action):
     """Build a pystray Menu from menu_spec, re-reading paused state
     each time pystray evaluates the callables (menu open / update)."""
@@ -295,7 +357,7 @@ def build_menu(pystray, on_action):
 
     def make_enabled(action):
         def _enabled(item):
-            for e in menu_spec(wp.is_paused()):
+            for e in _current_menu_spec():
                 if e["action"] == action:
                     return e["enabled"]
             return True
@@ -303,13 +365,13 @@ def build_menu(pystray, on_action):
 
     def make_checked(action):
         def _checked(item):
-            for e in menu_spec(wp.is_paused()):
+            for e in _current_menu_spec():
                 if e["action"] == action:
                     return e["checked"]
             return False
         return _checked
 
-    for entry in menu_spec(wp.is_paused()):
+    for entry in _current_menu_spec():
         if entry["action"] is None:
             items.append(pystray.Menu.SEPARATOR)
             continue
@@ -370,8 +432,38 @@ def run() -> int:
                     icon.update_menu()
                 except Exception:
                     pass
+            if action == "update" and ok:
+                # New code is in place and the restart helper is
+                # running; stop this (old-code) tray so the helper
+                # starts the new one.
+                icon_holder["icon"].stop()
 
         threading.Thread(target=work, daemon=True).start()
+
+    def update_watch() -> None:
+        """Check GitHub Releases at startup, then daily (the check
+        itself is throttled inside updater). One notification per
+        new version; snoozed versions are never re-announced."""
+        announced: set[str] = set()
+        while True:
+            try:
+                info = updater.check_for_update()
+            except Exception:
+                info = None
+            if info and info["version"] not in announced:
+                announced.add(info["version"])
+                icon = icon_holder.get("icon")
+                if icon is not None:
+                    try:
+                        icon.notify(
+                            f"Update available: v{info['version']} "
+                            f"(installed v{updater.current_version()}). "
+                            "Right-click the tray icon to install it.",
+                            APP_NAME)
+                        icon.update_menu()
+                    except Exception:
+                        pass
+            threading.Event().wait(3600)
 
     def _setup(icon) -> None:
         # pystray calls this once its message loop is up; a custom
@@ -387,6 +479,8 @@ def run() -> int:
             menu=build_menu(pystray, on_action),
         )
         icon_holder["icon"] = icon
+        threading.Thread(target=update_watch, daemon=True,
+                         name="update-watch").start()
         icon.run(setup=_setup)
     except Exception:
         # Icon creation / message loop failures must land in

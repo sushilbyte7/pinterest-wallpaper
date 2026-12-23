@@ -259,7 +259,10 @@ class RefillTests(TempDataMixin, unittest.TestCase):
                           downloader=self.fake_downloader)
         self.assertEqual(added, 0)  # queue full
 
-    def test_refill_respects_per_run_cap_and_history(self):
+    def test_refill_fills_to_full_and_respects_history(self):
+        # refill_max_per_run is a floor, not a cap (23 Dec 2026 fix):
+        # one run fills toward queue_size so an empty queue recovers
+        # fully; history IDs still never come back.
         self.cfg.update(queue_size=15, refill_max_per_run=2,
                         download_pause_seconds=0)
         pool = [cand(f"https://i/{n}.jpg", 1920, 1080, pin=f"id{n}")
@@ -268,7 +271,7 @@ class RefillTests(TempDataMixin, unittest.TestCase):
         added = wp.refill(self.cfg, rng=random.Random(4),
                           fetcher=self.fake_fetcher(pool),
                           downloader=self.fake_downloader)
-        self.assertEqual(added, 2)  # gentle: cap per run
+        self.assertEqual(added, 5)  # all suitable, not capped at 2
         self.assertNotIn("id0", {i["id"] for i in wp.load_queue()})
 
     def test_refill_placeholder_feed_is_noop(self):

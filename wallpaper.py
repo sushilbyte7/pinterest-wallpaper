@@ -11,18 +11,26 @@ How it works
   login. The feed address is "feed_url" in config.json.
 * A local queue of ~15 wallpapers is kept in data/queue/ (bounded by
   queue_size and max_queue_mb in config.json).
-* The wallpaper changes ONLY at logon/startup, never while the PC is
-  on. At logon, --apply sets the next queued wallpaper (no internet
-  needed) only if at least "min_change_interval_hours" (default 6)
-  have passed since the last change, so repeated restarts a few
-  minutes apart keep the same wallpaper. The previously displayed
-  file is deleted only after the new one is successfully set, and its
-  feed ID is recorded in history so wallpapers never repeat.
+* The wallpaper changes ONLY at startup, never while the PC is on,
+  and only if at least "min_change_interval_hours" (default 6) have
+  passed since the last change, so repeated restarts a few minutes
+  apart keep the same wallpaper. A SYSTEM boot task (--preapply)
+  sets it BEFORE logon - registry hive + TranscodedWallpaper cache -
+  so the desktop already shows the new wallpaper at sign-in and the
+  change is never seen happening. The logon --apply task remains as
+  an idempotent fallback (it no-ops if the boot task already ran).
+  The previously displayed file is deleted only after the new one
+  is successfully set, and its feed ID is recorded in history so
+  wallpapers never repeat.
 * A separate background --refill (2 minutes after logon, then every
-  4 hours) tops the queue back up from the feed, a few images at a
-  time. It NEVER changes the wallpaper mid-session. Downloaded images
-  are verified with Pillow (real dimensions, landscape) and converted
-  to JPEG before they enter the queue.
+  4 hours) tops the queue back up to full from the feed. It NEVER
+  changes the wallpaper mid-session. Downloaded images are verified
+  with Pillow (real dimensions, landscape) and converted to JPEG
+  before they enter the queue. Manual Change Now / Not For Me never
+  dead-end on an empty queue either: they fetch a fresh wallpaper
+  first, then apply it, and any change that leaves the queue low
+  kicks off a background top-up right away - so rapid Change Now
+  clicks cannot strand the queue at 0/15.
 * Like / Not For Me feedback (tray menu) is queued locally in
   data/feedback-queue.json and sent to "feedback_url" in config.json
   so Muse can learn your taste. Payload is only: wallpaper id,
@@ -33,6 +41,11 @@ How it works
 Manual use:
     python wallpaper.py            # refill (if needed) + apply next
     python wallpaper.py --apply    # logon apply (respects the interval)
+    python wallpaper.py --preapply --user-sid <SID> --user-name <DOMAIN\\user>
+                                   # boot task (SYSTEM, before logon):
+                                   # pre-set wallpaper so it is already
+                                   # there at sign-in; --profile-path
+                                   # optional (default: from registry)
     python wallpaper.py --refill   # top up the queue from the feed only
     python wallpaper.py --dry-run  # fetch the feed, download nothing
     python wallpaper.py --like        # like current wallpaper (feedback)
@@ -50,6 +63,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -108,6 +122,9 @@ DEFAULT_CONFIG = {
     "min_height": 1080,
     "fallback_min_width": 1024,
     "fallback_min_height": 576,
+    # Floor, not a cap: a refill always fills the queue back to
+    # queue_size in one run (at least this many), so an empty queue
+    # recovers fully instead of 5-at-a-time over 12 hours.
     "refill_max_per_run": 5,
     "download_pause_seconds": 1.0,
     "history_limit": 1000,
@@ -133,6 +150,15 @@ USER_AGENT = (
 )
 
 log = logging.getLogger("wallpaper")
+
+# Serialises manual applies (Change Now / Not For Me) inside one
+# process, so rapid clicks queue up one-at-a-time instead of racing
+# the queue manifest. RLock: not_for_me -> apply paths re-enter.
+_apply_lock = threading.RLock()
+# Single-flight guard for background refills: held from the moment a
+# refill is scheduled until it finishes, so rapid Change Now clicks
+# (each leaving the queue low) spawn at most one refill thread.
+_refill_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------
@@ -817,6 +843,322 @@ def set_wallpaper(path: Path) -> bool:
 
 
 # --------------------------------------------------------------------------
+# pre-logon apply (SYSTEM boot task): wallpaper already set at sign-in
+# --------------------------------------------------------------------------
+# The boot task runs as SYSTEM at startup (and on resume-from-hybrid-
+# shutdown, which Fast Startup uses instead of a real boot). Nobody is
+# signed in yet, so SystemParametersInfo has no desktop to act on.
+# Instead we write what Explorer will read at sign-in:
+#   1. the user's registry hive: Control Panel\Desktop\Wallpaper
+#      (loaded from NTUSER.DAT, or HKU\<SID> if already loaded), and
+#   2. the rendered cache %APPDATA%\Microsoft\Windows\Themes\
+#      TranscodedWallpaper (+ clear CachedFiles), because Explorer
+#      displays the cache and a stale cache can show the old picture
+#      even when the registry already points at the new one.
+# If the target user is ALREADY signed in (sleep wake, or they signed
+# in faster than the boot task ran), preapply does nothing: changing
+# then would be seen, and the logon --apply fallback handles it.
+def _enable_privileges(names=("SeBackupPrivilege", "SeRestorePrivilege")):
+    """Enable token privileges needed to load another user's hive.
+    SYSTEM holds them; they just are not enabled by default."""
+    import ctypes
+    from ctypes import wintypes
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD),
+                    ("HighPart", wintypes.LONG)]
+
+    class LUID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+    class TOKEN_PRIVILEGES(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD),
+                    ("Privileges", LUID_AND_ATTRIBUTES * len(names))]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    token = wintypes.HANDLE()
+    TOKEN_ADJUST_PRIVILEGES = 0x0020
+    TOKEN_QUERY = 0x0008
+    if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(token)):
+        raise OSError("OpenProcessToken failed: "
+                      f"{ctypes.get_last_error()}")
+    try:
+        privs = TOKEN_PRIVILEGES()
+        privs.PrivilegeCount = len(names)
+        SE_PRIVILEGE_ENABLED = 0x00000002
+        for i, name in enumerate(names):
+            if not advapi32.LookupPrivilegeValueW(
+                    None, name, ctypes.byref(privs.Privileges[i].Luid)):
+                raise OSError(f"LookupPrivilegeValueW({name}) failed: "
+                              f"{ctypes.get_last_error()}")
+            privs.Privileges[i].Attributes = SE_PRIVILEGE_ENABLED
+        if not advapi32.AdjustTokenPrivileges(
+                token, False, ctypes.byref(privs), 0, None, None):
+            raise OSError("AdjustTokenPrivileges failed: "
+                          f"{ctypes.get_last_error()}")
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def user_is_signed_in(user_name: str) -> bool | None:
+    """True if the target user has a live session (active or
+    disconnected/locked), False if nobody/they are not signed in,
+    None if it cannot be determined (caller must then skip, so a
+    wallpaper is never changed in front of the user)."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    target = (user_name or "").split("\\")[-1].strip().lower()
+    if not target:
+        return None
+
+    class WTS_SESSION_INFO(ctypes.Structure):
+        _fields_ = [("SessionId", wintypes.DWORD),
+                    ("pWinStationName", wintypes.LPWSTR),
+                    ("State", ctypes.c_int)]
+
+    wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    WTS_CURRENT_SERVER_HANDLE = None
+    sessions = ctypes.POINTER(WTS_SESSION_INFO)()
+    count = wintypes.DWORD()
+    if not wtsapi32.WTSEnumerateSessionsW(
+            WTS_CURRENT_SERVER_HANDLE, 0, 1,
+            ctypes.byref(sessions), ctypes.byref(count)):
+        log.warning("WTSEnumerateSessionsW failed: %s",
+                    ctypes.get_last_error())
+        return None
+    # WTSActive=0, WTSConnected=1, WTSConnectQuery=2, WTSShadow=3,
+    # WTSDisconnected=4: all mean the user session exists. Listen/
+    # Reset/Down/Init (5-9) and the services session 0 do not.
+    signed_in_states = {0, 1, 2, 3, 4}
+    try:
+        for i in range(count.value):
+            info = sessions[i]
+            if info.SessionId == 0 or info.State not in signed_in_states:
+                continue
+            buf = wintypes.LPWSTR()
+            size = wintypes.DWORD()
+            WTSUserName = 5
+            if not wtsapi32.WTSQuerySessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE, info.SessionId,
+                    WTSUserName, ctypes.byref(buf), ctypes.byref(size)):
+                continue
+            try:
+                name = (buf.value or "").strip().lower()
+            finally:
+                wtsapi32.WTSFreeMemory(buf)
+            if name == target:
+                return True
+        return False
+    finally:
+        wtsapi32.WTSFreeMemory(sessions)
+
+
+def profile_path_for_sid(sid: str, winreg_module=None) -> Path | None:
+    """ProfileImagePath from HKLM ProfileList (authoritative, unlike
+    guessing C:\\Users\\<name>)."""
+    if winreg_module is None:
+        if sys.platform != "win32":
+            return None
+        import winreg as winreg_module
+    try:
+        with winreg_module.OpenKey(
+                winreg_module.HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
+                f"ProfileList\\{sid}") as key:
+            value, _ = winreg_module.QueryValueEx(key, "ProfileImagePath")
+        # REG_EXPAND_SZ may contain %SystemDrive% etc.
+        return Path(os.path.expandvars(str(value)))
+    except OSError:
+        return None
+
+
+def _write_wallpaper_values(winreg_module, root_key, image_path: Path):
+    """Set Control Panel\\Desktop wallpaper values under an open hive
+    root. Existing style (fill/fit/...) is preserved; only missing
+    values get the fill default the logon setter effectively uses."""
+    with winreg_module.CreateKeyEx(
+            root_key, "Control Panel\\Desktop", 0,
+            winreg_module.KEY_SET_VALUE | winreg_module.KEY_QUERY_VALUE) as key:
+        winreg_module.SetValueEx(key, "Wallpaper", 0,
+                                 winreg_module.REG_SZ, str(image_path))
+        for name, default in (("WallpaperStyle", "10"),
+                              ("TileWallpaper", "0")):
+            try:
+                winreg_module.QueryValueEx(key, name)
+            except OSError:
+                winreg_module.SetValueEx(key, name, 0,
+                                         winreg_module.REG_SZ, default)
+    # Settings > Background history (best effort, cosmetic).
+    try:
+        with winreg_module.CreateKeyEx(
+                root_key,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\"
+                "Explorer\\Wallpapers", 0,
+                winreg_module.KEY_SET_VALUE) as key:
+            winreg_module.SetValueEx(key, "BackgroundHistoryPath0", 0,
+                                     winreg_module.REG_SZ, str(image_path))
+    except OSError:
+        pass
+
+
+def _replace_transcoded_cache(image_path: Path, profile_path: Path) -> bool:
+    """Overwrite Explorer's rendered wallpaper cache with the new
+    image and clear per-resolution cached copies, so the desktop at
+    sign-in shows the new picture even if Explorer trusts the cache
+    over the registry path. Best effort: registry is authoritative."""
+    themes = (profile_path / "AppData" / "Roaming" / "Microsoft"
+              / "Windows" / "Themes")
+    try:
+        themes.mkdir(parents=True, exist_ok=True)
+        tmp = themes / "TranscodedWallpaper.tmp"
+        shutil.copyfile(image_path, tmp)
+        os.replace(tmp, themes / "TranscodedWallpaper")
+        cached = themes / "CachedFiles"
+        if cached.is_dir():
+            for old in cached.iterdir():
+                try:
+                    if old.is_file():
+                        old.unlink()
+                except OSError:
+                    pass
+        return True
+    except OSError:
+        log.warning("Could not refresh TranscodedWallpaper cache in %s",
+                    themes, exc_info=True)
+        return False
+
+
+def set_wallpaper_prelogon(image_path: Path, sid: str,
+                           profile_path: Path,
+                           winreg_module=None) -> bool:
+    """Point the target user's desktop at image_path before sign-in.
+    Returns False (logon fallback will apply visibly instead) on any
+    registry failure; the queue item is then put back by apply_next."""
+    if winreg_module is None:
+        if sys.platform != "win32":
+            log.warning("preapply is Windows-only; not setting %s",
+                        image_path)
+            return False
+        import winreg as winreg_module
+        try:
+            _enable_privileges()
+        except OSError:
+            log.warning("Could not enable hive privileges",
+                        exc_info=True)
+    image_path = image_path.resolve()
+    loaded_name = None
+    root_key = None
+    try:
+        try:
+            root_key = winreg_module.OpenKey(
+                winreg_module.HKEY_USERS, sid, 0,
+                winreg_module.KEY_SET_VALUE
+                | winreg_module.KEY_QUERY_VALUE)
+            log.info("Preapply: profile hive already loaded (HKU\\%s)",
+                     sid)
+        except OSError:
+            ntuser = profile_path / "NTUSER.DAT"
+            if not ntuser.exists():
+                log.error("Preapply: %s not found", ntuser)
+                return False
+            loaded_name = f"PinterestWallpaper-{os.getpid()}"
+            winreg_module.LoadKey(winreg_module.HKEY_USERS,
+                                  loaded_name, str(ntuser))
+            root_key = winreg_module.OpenKey(
+                winreg_module.HKEY_USERS, loaded_name, 0,
+                winreg_module.KEY_SET_VALUE
+                | winreg_module.KEY_QUERY_VALUE)
+            log.info("Preapply: loaded hive %s", ntuser)
+        _write_wallpaper_values(winreg_module, root_key, image_path)
+        winreg_module.FlushKey(root_key)
+    except OSError:
+        log.exception("Preapply: registry write failed for %s",
+                      image_path)
+        return False
+    finally:
+        if root_key is not None:
+            try:
+                winreg_module.CloseKey(root_key)
+            except OSError:
+                pass
+        if loaded_name:
+            try:
+                winreg_module.UnLoadKey(winreg_module.HKEY_USERS,
+                                        loaded_name)
+            except OSError:
+                log.warning("Preapply: could not unload hive %s",
+                            loaded_name, exc_info=True)
+    _replace_transcoded_cache(image_path, profile_path)
+    log.info("Preapply: wallpaper pre-set for sign-in: %s", image_path)
+    return True
+
+
+def _grant_user_modify(sid: str, runner=None) -> None:
+    """Files the SYSTEM boot task writes (state/queue/history/log)
+    must stay writable by the user tasks. New files inherit the data
+    folder ACL, so grant the user Modify (inheritable) there. Best
+    effort; failure only logs."""
+    if sys.platform != "win32" or not sid:
+        return
+    run = runner or (lambda cmd: subprocess.run(
+        cmd, capture_output=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+    try:
+        run(["icacls", str(DATA_DIR), "/grant",
+             f"*{sid}:(OI)(CI)M", "/T", "/Q"])
+    except Exception:
+        log.warning("Preapply: icacls grant failed", exc_info=True)
+
+
+def preapply_next(cfg: dict, sid: str, user_name: str,
+                  profile_path: Path | None = None, setter=None,
+                  signed_in_checker=None,
+                  now_dt: datetime | None = None) -> bool:
+    """Boot-task entry: if a change is due and the user is not signed
+    in, pre-set the next wallpaper so it is already there at sign-in.
+    Every skip leaves the queue untouched; the logon --apply task is
+    the fallback and no-ops after a successful preapply because the
+    interval timer was reset."""
+    now_dt = (now_dt or datetime.now().astimezone()).astimezone()
+    if is_paused():
+        log.info("Preapply: rotation paused; not changing wallpaper.")
+        return False
+    if not change_due(cfg, now_dt=now_dt):
+        log.info("Preapply: minimum interval not reached; keeping "
+                 "current wallpaper.")
+        return False
+    checker = signed_in_checker or user_is_signed_in
+    signed_in = checker(user_name)
+    if signed_in is not False:
+        log.info("Preapply: user %s (signed_in=%s); leaving it to the "
+                 "logon apply so nothing changes in front of them.",
+                 "already signed in" if signed_in else
+                 "sign-in state unknown", signed_in)
+        return False
+    if profile_path is None:
+        profile_path = profile_path_for_sid(sid)
+    if profile_path is None:
+        log.error("Preapply: no profile path for SID %s; leaving it "
+                  "to the logon apply.", sid)
+        return False
+    if setter is None:
+        def setter(path, _sid=sid, _profile=profile_path):
+            return set_wallpaper_prelogon(path, _sid, _profile)
+    changed = apply_next(cfg, setter=setter, respect_interval=True,
+                         now_dt=now_dt)
+    if changed:
+        _grant_user_modify(sid)
+    return changed
+
+
+
+# --------------------------------------------------------------------------
 # apply (logon, offline, instant)
 # --------------------------------------------------------------------------
 def apply_next(cfg: dict, setter=set_wallpaper, force: bool = False,
@@ -848,6 +1190,17 @@ def apply_next(cfg: dict, setter=set_wallpaper, force: bool = False,
                      eligible.strftime("%Y-%m-%d %H:%M"))
             return False
     with FileLock():
+        # Re-check under the lock: a racing boot/logon apply that
+        # already changed the wallpaper reset the interval (or the
+        # user paused in between), so this run must do nothing.
+        if is_paused() and not force:
+            log.info("Rotation is paused (kept wallpaper); not changing it.")
+            return False
+        if respect_interval and not force and \
+                next_eligible_at(cfg, now_dt=now_dt) is not None:
+            log.info("Startup apply: interval no longer due (another "
+                     "apply just ran); keeping current wallpaper.")
+            return False
         queue = trim_queue(cfg)
         if not queue:
             log.info("Queue empty; keeping current wallpaper.")
@@ -908,36 +1261,44 @@ def apply_next(cfg: dict, setter=set_wallpaper, force: bool = False,
 
 def not_for_me(cfg: dict, setter=set_wallpaper,
                try_refill: bool = False, rng=None,
-               now_dt: datetime | None = None) -> bool:
+               now_dt: datetime | None = None,
+               refill_starter=None) -> bool:
     """Block the current wallpaper forever (by feed ID), record dislike
     feedback for Muse, and replace it right away (manual action: it
     bypasses the minimum change interval and resets its timer).
-    Returns True if a new wallpaper was set. If the queue is empty the
-    blocked wallpaper stays on screen for now (it is deleted when the
-    next one is set) and False is returned."""
-    current = read_json(CURRENT_PATH, {})
-    if not isinstance(current, dict) or not current.get("file"):
-        log.warning("No wallpaper has been set yet; nothing to block.")
-        return False
-    try:
-        record_feedback("dislike", current=current, now_dt=now_dt)
-    except Exception:  # feedback must never block the block/replace
-        log.exception("Could not record dislike feedback")
-    block_wallpaper(item_id=str(current.get("id") or ""),
-                    pin_id=str(current.get("pin_id") or ""),
-                    key=str(current.get("key") or ""))
-    if is_paused():
-        set_paused(False)
-    if apply_next(cfg, setter=setter, force=True, now_dt=now_dt):
-        return True
-    if try_refill:
-        log.info("Queue empty; trying a refill before replacing.")
-        refill(cfg, limit=5, rng=rng)
+    Returns True if a new wallpaper was set. An empty queue is not a
+    dead end when try_refill is set: one fresh wallpaper is fetched
+    synchronously, then applied. Only if the feed is unreachable (or
+    has nothing suitable) does the blocked wallpaper stay on screen
+    for now (deleted when the next one is set) with False returned."""
+    with _apply_lock:
+        current = read_json(CURRENT_PATH, {})
+        if not isinstance(current, dict) or not current.get("file"):
+            log.warning("No wallpaper has been set yet; nothing to block.")
+            return False
+        try:
+            record_feedback("dislike", current=current, now_dt=now_dt)
+        except Exception:  # feedback must never block the block/replace
+            log.exception("Could not record dislike feedback")
+        block_wallpaper(item_id=str(current.get("id") or ""),
+                        pin_id=str(current.get("pin_id") or ""),
+                        key=str(current.get("key") or ""))
+        if is_paused():
+            set_paused(False)
         if apply_next(cfg, setter=setter, force=True, now_dt=now_dt):
+            maybe_refill_async(cfg, starter=refill_starter)
             return True
-    log.warning("Blocked, but the queue is empty, so the current wallpaper "
-                "stays until the next refill replaces and deletes it.")
-    return False
+        if try_refill:
+            log.info("Queue empty; fetching a fresh wallpaper before "
+                     "replacing.")
+            if _refill_one_sync(cfg, rng=rng) and apply_next(
+                    cfg, setter=setter, force=True, now_dt=now_dt):
+                maybe_refill_async(cfg, starter=refill_starter)
+                return True
+        log.warning("Blocked, but no fresh wallpaper could be fetched, "
+                    "so the current wallpaper stays until a refill "
+                    "replaces and deletes it.")
+        return False
 
 
 def open_original_pin(opener=None) -> bool:
@@ -1237,11 +1598,12 @@ def refill(cfg: dict, limit: int | None = None,
            rng: random.Random | None = None, fetcher=fetch_feed,
            downloader=download_image, feedback_opener=None) -> int:
     """Top the queue up to queue_size from the feed. Returns how many
-    were added. At most refill_max_per_run downloads per run (limit
-    overrides it, e.g. the install preload), with pauses between them.
-    Also sends any queued Like/Not For Me feedback. Refill NEVER
-    changes the wallpaper: changes happen only at startup (subject to
-    the minimum interval) or by manual tray action."""
+    were added. One run fills the queue back to full: refill_max_per_run
+    is only a floor (an explicit limit overrides it, e.g. limit=1 for
+    the fetch-one-then-apply path, or the install preload), with pauses
+    between downloads. Also sends any queued Like/Not For Me feedback.
+    Refill NEVER changes the wallpaper: changes happen only at startup
+    (subject to the minimum interval) or by manual tray action."""
     try:
         send_pending_feedback(cfg, opener=feedback_opener)
     except Exception:  # feedback must never break refill
@@ -1253,7 +1615,10 @@ def refill(cfg: dict, limit: int | None = None,
     if needed <= 0:
         log.info("Queue already full (%d).", len(queue))
         return 0
-    cap = cfg["refill_max_per_run"] if limit is None else limit
+    # Fill to full in one run; refill_max_per_run (default 5) is a
+    # floor so old configs keep working, never a reason to leave an
+    # empty queue at 5/15 for hours.
+    cap = max(cfg["refill_max_per_run"], needed) if limit is None else limit
     target = min(needed, cap)
     log.info("Refill: queue %d/%d, adding up to %d",
              len(queue), cfg["queue_size"], target)
@@ -1344,11 +1709,105 @@ def refill(cfg: dict, limit: int | None = None,
     return added
 
 
+def refill_threshold(cfg: dict) -> int:
+    """Queue level below which a change triggers a background top-up
+    (10 for the default queue of 15)."""
+    return max(1, (cfg["queue_size"] * 2) // 3)
+
+
+def refill_async(cfg: dict, starter=None):
+    """Top the queue up on a background daemon thread, single-flight:
+    if a refill is already running (or scheduled), returns None and
+    spawns nothing, however many rapid clicks ask. Returns the thread
+    (or the starter's return value in tests)."""
+    if not _refill_lock.acquire(blocking=False):
+        log.info("Refill already running; not starting another.")
+        return None
+
+    def work() -> None:
+        try:
+            refill(cfg)
+        except Exception:
+            log.exception("Background refill failed")
+        finally:
+            _refill_lock.release()
+
+    try:
+        if starter is not None:
+            return starter(work)
+        thread = threading.Thread(target=work, daemon=True,
+                                  name="queue-refill")
+        thread.start()
+        return thread
+    except Exception:
+        _refill_lock.release()
+        raise
+
+
+def maybe_refill_async(cfg: dict, starter=None):
+    """After a successful change: if the queue dropped below the
+    threshold, start a background top-up immediately instead of
+    waiting hours for the scheduled refill. No-op when the queue is
+    healthy or no feed is configured."""
+    if not feed_is_configured(cfg):
+        return None
+    queued = len(load_queue())
+    if queued >= refill_threshold(cfg):
+        return None
+    log.info("Queue low (%d/%d); refilling in the background.",
+             queued, cfg["queue_size"])
+    return refill_async(cfg, starter=starter)
+
+
+def _refill_one_sync(cfg: dict, rng=None) -> int:
+    """Fetch ONE fresh wallpaper synchronously (the empty-queue
+    Change Now / Not For Me path: a few seconds' wait, then apply).
+    Waits for an already-running background refill instead of racing
+    it; returns how many were added (0 = feed unreachable / nothing
+    suitable, caller keeps the current wallpaper)."""
+    if not _refill_lock.acquire(timeout=120):
+        log.warning("Background refill still running; not fetching "
+                    "another wallpaper in parallel.")
+        return 0
+    try:
+        if load_queue():
+            return 0  # the background refill already delivered
+        return refill(cfg, limit=1, rng=rng)
+    finally:
+        _refill_lock.release()
+
+
+def change_now(cfg: dict, setter=set_wallpaper, rng=None,
+               now_dt: datetime | None = None,
+               refill_starter=None) -> bool:
+    """Manual Change Wallpaper Now. Bypasses the startup interval and
+    the pause (the tray unpauses first), resets the interval timer.
+    An empty queue is never a dead end: one fresh wallpaper is
+    fetched synchronously and then applied. Returns False only when
+    nothing could be set (feed unreachable / nothing suitable /
+    setter failed) - the current wallpaper is kept then. After a
+    successful change that leaves the queue low, a background refill
+    tops it back up. Rapid clicks serialise on _apply_lock."""
+    with _apply_lock:
+        if not load_queue():
+            log.info("Queue empty; fetching a fresh wallpaper first.")
+            _refill_one_sync(cfg, rng=rng)
+        if not apply_next(cfg, setter=setter, force=True,
+                          now_dt=now_dt):
+            return False
+        maybe_refill_async(cfg, starter=refill_starter)
+        return True
+
+
 # --------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Pinterest wallpaper changer (curated feed edition)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preapply", action="store_true",
+                      help="boot task (SYSTEM, before logon): pre-set "
+                           "the next wallpaper if the interval passed "
+                           "and the user is not signed in yet")
     mode.add_argument("--apply", action="store_true",
                       help="startup apply: set next queued wallpaper if "
                            "the minimum change interval has passed "
@@ -1375,6 +1834,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None,
                         help="max downloads this refill run (install preload)")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--user-sid", default="",
+                        help="with --preapply: target user SID")
+    parser.add_argument("--user-name", default="",
+                        help="with --preapply: target user DOMAIN\\name")
+    parser.add_argument("--profile-path", default="",
+                        help="with --preapply: target profile folder "
+                             "(default: read from the registry)")
     args = parser.parse_args(argv)
 
     setup_logging(args.verbose)
@@ -1435,10 +1901,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             current = read_json(CURRENT_PATH, {})
             if isinstance(current, dict) and current.get("file"):
-                print("Blocked. That wallpaper will never come back. The "
-                      "queue is empty right now, so it stays on screen "
-                      "until the next refill replaces and deletes it. "
-                      "Muse noted the dislike.")
+                print("Blocked. That wallpaper will never come back. No "
+                      "fresh wallpaper could be fetched right now "
+                      "(offline, or nothing new in the feed), so it "
+                      "stays on screen until a refill replaces and "
+                      "deletes it. Muse noted the dislike.")
             else:
                 print("No wallpaper has been set yet, so nothing was blocked.")
             return 0
@@ -1477,7 +1944,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Next change eligible: at the first startup after "
                       f"{eligible.strftime('%Y-%m-%d %H:%M')}")
             else:
-                print("Next change eligible: at next startup")
+                print("Next change eligible: at next startup "
+                      "(pre-set before sign-in by the boot task)")
             counts = feedback_counts()
             print(f"Feedback endpoint set: "
                   f"{'yes' if feedback_is_configured(cfg) else 'NO - feedback_url in config.json still needs the real address; feedback is queued locally'}")
@@ -1487,6 +1955,15 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(current, dict) and current.get("pin_url"):
                 print(f"Original pin: {current['pin_url']}")
             return 0
+        if args.preapply:
+            if not args.user_sid or not args.user_name:
+                log.error("--preapply needs --user-sid and --user-name")
+                return 2
+            preapply_next(
+                cfg, sid=args.user_sid, user_name=args.user_name,
+                profile_path=(Path(args.profile_path)
+                              if args.profile_path else None))
+            return 0  # never fail boot
         if args.apply:
             # Startup/logon path: the ONLY automatic change, gated by
             # the minimum interval. --force is a manual bypass.
@@ -1496,6 +1973,17 @@ def main(argv: list[str] | None = None) -> int:
                        respect_interval=not args.force)
             if pending_feedback_count():
                 send_pending_feedback(cfg, timeout=8)
+            # Startup change (or a skipped one) must not leave a low
+            # queue waiting hours for the scheduled refill. This task
+            # runs hidden after logon and the wallpaper is already
+            # set, so topping up here blocks nobody. Refill never
+            # changes the wallpaper itself.
+            if feed_is_configured(cfg) and \
+                    len(load_queue()) < refill_threshold(cfg):
+                log.info("Queue low after startup apply (%d/%d); "
+                         "refilling now.", len(load_queue()),
+                         cfg["queue_size"])
+                refill(cfg, rng=rng)
             return 0  # never fail logon
         if args.refill:
             refill(cfg, limit=args.limit, rng=rng)

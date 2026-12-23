@@ -275,7 +275,10 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("New-ScheduledTaskPrincipal -UserId $me "
                       "-LogonType Interactive", ps1)
         self.assertEqual(ps1.count("-Principal $principal"), 2)
-        self.assertEqual(ps1.count("Register-ScheduledTask"), 2)
+        # Plus the SYSTEM boot (pre-logon) task principal.
+        self.assertIn('-UserId "SYSTEM"', ps1)
+        self.assertIn("-Principal $bootPrincipal", ps1)
+        self.assertEqual(ps1.count("Register-ScheduledTask"), 3)  # boot + apply + refill
         self.assertEqual(ps1.count("-AtLogOn -User $me"), 2)
 
     def test_install_ps1_preserves_user_data(self):

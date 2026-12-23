@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 import tray
+import updater
 import wallpaper as wp
 
 APP_TITLE = "Wallpaper App"
@@ -107,6 +108,9 @@ def build_state(cfg: dict | None = None) -> dict:
                           if eligible else ""),
         "feed_configured": wp.feed_is_configured(cfg),
         "feedback_configured": wp.feedback_is_configured(cfg),
+        "version": updater.current_version(),
+        "update": ({"version": info["version"]}
+                   if (info := updater.pending_update()) else None),
     }
 
 
@@ -263,6 +267,13 @@ def consume_focus_request(since: float) -> bool:
     return True
 
 
+def _check_update_quietly() -> None:
+    try:
+        updater.check_for_update()
+    except Exception:
+        pass
+
+
 # --------------------------------------------------------------------------
 # JS bridge (pywebview js_api). Actions share tray.dispatch exactly.
 # --------------------------------------------------------------------------
@@ -276,7 +287,20 @@ class WallpaperApi:
                 "state": self._state_builder()}
 
     def get_state(self) -> dict:
+        # Kick a throttled background update check (at most daily);
+        # the banner appears on the next state refresh if one lands.
+        threading.Thread(target=_check_update_quietly, daemon=True,
+                         name="app-update-check").start()
         return self._state_builder()
+
+    def check_update(self) -> dict:
+        return self._action("check_update")
+
+    def update_now(self) -> dict:
+        return self._action("update")
+
+    def snooze_update(self) -> dict:
+        return self._action("snooze_update")
 
     def _action(self, action: str) -> dict:
         try:

@@ -1,12 +1,32 @@
 # Removes everything install.ps1 set up:
-#   - scheduled tasks PinterestWallpaper-Apply / -Refill
+#   - scheduled tasks PinterestWallpaper-PreApply (SYSTEM boot task;
+#     removing it needs admin, so one UAC prompt may appear),
+#     PinterestWallpaper-Apply / -Refill
 #     (and the legacy PinterestWallpaper-Tray task from older versions)
 #   - the "Pinterest Wallpaper Tray" Startup-folder shortcut
 #   - any running tray icon process for this folder's tray.py
 #   - desktop shortcuts left by very old versions
 # Favorites\ and data\ are NOT touched.
+param([switch]$ElevatedRemovePreapply)
 $ErrorActionPreference = "Continue"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# Elevated helper: remove only the SYSTEM boot task, then return.
+if ($ElevatedRemovePreapply) {
+    try {
+        Stop-ScheduledTask -TaskName "PinterestWallpaper-PreApply" `
+            -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask `
+            -TaskName "PinterestWallpaper-PreApply" `
+            -Confirm:$false -ErrorAction Stop
+        Write-Host "Boot task removed: PinterestWallpaper-PreApply"
+        $global:LASTEXITCODE = 0
+    } catch {
+        Write-Host "Could not remove boot task: $($_.Exception.Message)"
+        $global:LASTEXITCODE = 1
+    }
+    return
+}
 $trayScript = Join-Path $here "tray.py"
 
 # Stop the running tray icon (only this folder's tray.py).
@@ -31,6 +51,54 @@ foreach ($name in @("PinterestWallpaper-Apply",
     } catch {}
 }
 Write-Host "Scheduled tasks removed (apply, refill, legacy tray)."
+
+# The SYSTEM boot task can only be removed with admin rights.
+$preapplyLeft = $false
+try {
+    $bootTask = Get-ScheduledTask `
+        -TaskName "PinterestWallpaper-PreApply" `
+        -ErrorAction SilentlyContinue
+    if ($bootTask) {
+        $isAdmin = $false
+        try {
+            $isAdmin = ([Security.Principal.WindowsPrincipal] `
+                [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+                [Security.Principal.WindowsBuiltInRole]::Administrator)
+        } catch {}
+        if ($isAdmin) {
+            & $PSCommandPath -ElevatedRemovePreapply
+            $preapplyLeft = ($LASTEXITCODE -ne 0)
+        } else {
+            Write-Host "One Windows permission prompt (UAC) will appear"
+            Write-Host "to remove the pre-logon boot task."
+            try {
+                $proc = Start-Process -FilePath "powershell.exe" `
+                    -ArgumentList ("-NoProfile -ExecutionPolicy " +
+                        "Bypass -File `"$PSCommandPath`" " +
+                        "-ElevatedRemovePreapply") `
+                    -Verb RunAs -Wait -PassThru
+                $preapplyLeft = ($proc.ExitCode -ne 0)
+            } catch {
+                $preapplyLeft = $true
+            }
+        }
+        if (-not $preapplyLeft) {
+            $still = Get-ScheduledTask `
+                -TaskName "PinterestWallpaper-PreApply" `
+                -ErrorAction SilentlyContinue
+            if ($still) { $preapplyLeft = $true }
+        }
+    }
+} catch {
+    $preapplyLeft = $true
+}
+if ($preapplyLeft) {
+    Write-Host "WARNING: the pre-logon boot task (PinterestWallpaper-"
+    Write-Host "PreApply) could NOT be removed without admin approval."
+    Write-Host "It may still pre-set a wallpaper at boot. Re-run"
+    Write-Host "uninstall.bat and approve the Windows prompt, or delete"
+    Write-Host "the task in Task Scheduler as administrator."
+}
 
 # Remove the Startup-folder shortcut.
 $startupDir = [Environment]::GetFolderPath("Startup")

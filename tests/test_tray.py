@@ -25,7 +25,8 @@ class MenuSpecTests(unittest.TestCase):
             "I Like This Wallpaper",
             "Keep This Wallpaper",
             "Resume Wallpaper Changes", "Not For Me", "Open Original Pin",
-            "-", "Open Favorites Folder", "Edit Settings", "-", "Exit",
+            "-", "Open Favorites Folder", "Edit Settings",
+            "Check for Updates", "-", "Exit",
         ])
 
     def test_resume_only_enabled_when_paused(self):
@@ -42,8 +43,8 @@ class DispatchTests(unittest.TestCase):
     def deps(self, **over):
         calls = []
         base = {
-            "apply_next": lambda cfg, force=False: calls.append(
-                ("apply", force)) or True,
+            "change_now": lambda cfg: calls.append(
+                ("change_now",)) or True,
             "like_current": lambda: calls.append(("like",)) or {"verdict": "like"},
             "send_feedback_async": lambda cfg: calls.append(("send_async",)),
             "keep_current": lambda: calls.append(("keep",)) or Path("fav.jpg"),
@@ -62,14 +63,17 @@ class DispatchTests(unittest.TestCase):
         deps, calls = self.deps(is_paused=lambda: True)
         ok, msg = tray.dispatch("change", cfg={}, deps=deps)
         self.assertTrue(ok)
-        self.assertEqual(calls, [("paused", False), ("apply", True)])
+        self.assertEqual(calls, [("paused", False), ("change_now",)])
         self.assertIn("New wallpaper", msg)
 
-    def test_change_empty_queue_message(self):
-        deps, _ = self.deps(apply_next=lambda cfg, force=False: False)
+    def test_change_fetch_failed_message(self):
+        # change_now already tried fetching on an empty queue; failure
+        # means offline / nothing suitable, current wallpaper kept.
+        deps, _ = self.deps(change_now=lambda cfg: False)
         ok, msg = tray.dispatch("change", cfg={}, deps=deps)
         self.assertFalse(ok)
-        self.assertIn("queue", msg)
+        self.assertIn("internet", msg)
+        self.assertIn("kept", msg)
 
     def test_like_records_feedback_and_sends_async(self):
         deps, calls = self.deps()
